@@ -23,6 +23,21 @@ jobs:
       run:
         shell: pwsh
     steps:
+      # premake5.lua pins this SDK, but neither the runner image nor the Visual Studio 2022 installer carries it anymore
+      - name: Install Windows SDK 10.0.22000
+        run: |
+          $installer = "$env:RUNNER_TEMP\winsdksetup.exe"
+          Invoke-WebRequest https://download.microsoft.com/download/1/0/e/10e6da02-01f7-40d4-8942-b98b53b36cf9/windowssdk/winsdksetup.exe -OutFile $installer
+          if ((Get-FileHash $installer).Hash -ne '521B6410D3FDD92ADBCFE941FC24746EA340288B3767FE39026BC70907AE0322') {
+            throw 'Unexpected Windows SDK installer hash'
+          }
+          $process = Start-Process $installer -Wait -PassThru -ArgumentList '/features + /quiet /norestart'
+          "Installer exit code: $($process.ExitCode)"
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          foreach ($file in 'Include\10.0.22000.0\um\windows.h', 'Debuggers\x64\symstore.exe') {
+            if (!(Test-Path "$kits\$file")) { throw "Windows SDK file missing: $file" }
+          }
+
       - name: Checkout
         run: |
           git init $env:ROOT_REPO
@@ -40,16 +55,6 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-
-      - name: Install Windows SDK 10.0.22000
-        run: |
-          $setup = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
-          $vs = "$env:ProgramFiles\Microsoft Visual Studio\2022\Enterprise"
-          $process = Start-Process $setup -Wait -PassThru -ArgumentList "modify --installPath `"$vs`" --add Microsoft.VisualStudio.Component.Windows11SDK.22000 --quiet --norestart --nocache"
-          "Installer exit code: $($process.ExitCode)"
-          if (!(Test-Path "${env:ProgramFiles(x86)}\Windows Kits\10\Include\10.0.22000.0\um\windows.h")) {
-            throw 'Windows SDK 10.0.22000 was not installed'
-          }
 
       - name: Tool versions
         run: |
@@ -73,6 +78,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Package
+        id: package
         run: |
           $sevenZip = "$env:ROOT_REPO\code\tools\ci\7z.exe"
           & $sevenZip x "$env:ROOT_REPO\out\server.zip" "-o$env:ROOT_PACKAGE" -y -bso0
@@ -122,7 +128,7 @@ jobs:
 
       # Uploaded even if the smoke test fails, so the build can still be inspected
       - name: Upload package
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           path: ${{ env.PACKAGE_ZIP }}
