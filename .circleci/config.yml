@@ -1,0 +1,61 @@
+version: 2.1
+
+# Started by hand: Pipelines > Trigger pipeline > build-fxserver-windows.
+# The free plan allows 1 hour per job and 30,000 credits a month, windows.large costs 120 credits a minute.
+
+jobs:
+  build:
+    machine:
+      image: windows-server-2022-gui:current
+      shell: powershell.exe -ExecutionPolicy Bypass
+    resource_class: windows.large
+    environment:
+      ROOT_REPO: C:\b\fivem
+      ROOT_PACKAGE: C:\b\FXServer
+      PACKAGE_ZIP: C:\b\FXServer-windows-x64.zip
+      CI_PROJECT_DIR: C:\b\fivem
+      CI_PIPELINE_ID: << pipeline.number >>
+      CFX_PRODUCT_NAME: fxserver
+      # node-gyp 9 needs distutils, which Python 3.12 removed. The build calls both `py` and `py -3`.
+      PY_PYTHON: '3.9'
+      PY_PYTHON3: '3.9'
+    steps:
+      - run:
+          name: Checkout
+          command: |
+            $submodules = "$PWD\submodules.txt"
+            git init -q $env:ROOT_REPO
+            cd $env:ROOT_REPO
+            git config core.symlinks true
+            git config core.longpaths true
+            git remote add origin https://github.com/atarevals/fivem-fxserver.git
+            git fetch -q --depth=1 origin $env:CIRCLE_SHA1
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            git checkout -q --detach FETCH_HEAD
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            git ls-tree -r HEAD | Select-String '^160000' | ForEach-Object Line | Set-Content $submodules
+      - restore_cache:
+          keys:
+            - submodules-v1-{{ checksum "submodules.txt" }}
+      - run:
+          name: Submodules, Windows SDK and Node.js
+          command: pwsh -NoProfile -File $env:ROOT_REPO\.circleci\setup.ps1; exit $LASTEXITCODE
+      - save_cache:
+          key: submodules-v1-{{ checksum "submodules.txt" }}
+          paths:
+            - C:\b\fivem\.git\modules
+      - run:
+          name: Build and pack
+          no_output_timeout: 20m
+          command: pwsh -NoProfile -File $env:ROOT_REPO\.circleci\build.ps1; exit $LASTEXITCODE
+      - run:
+          name: Package and smoke test
+          command: pwsh -NoProfile -File $env:ROOT_REPO\.circleci\package.ps1; exit $LASTEXITCODE
+      - store_artifacts:
+          path: C:\b\FXServer-windows-x64.zip
+          destination: FXServer-windows-x64.zip
+
+workflows:
+  build-fxserver-windows:
+    jobs:
+      - build
