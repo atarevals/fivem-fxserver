@@ -1,0 +1,12 @@
+[package]
+name = "onesync"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[profile.release]
+# nothing may unwind into the C++ callers
+panic = "abort"

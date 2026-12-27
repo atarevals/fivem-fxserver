@@ -115,6 +115,13 @@ try {
         Measure-Stage 'Running MSBuild' { Invoke-RunMSBuild -Context $ctx -Tools $tools }.GetNewClosure()
     }
 
+    if ($env:ONESYNC_RUST_LIB -and $Mode -ne 'onesync') {
+        Measure-Stage 'Comparing Rust with C++' {
+            & "$($ctx.MSBuildOutput)\CitiTest.exe" '[onesync-rust]'
+            if ($LASTEXITCODE) { throw 'The Rust and C++ parts of OneSync disagree' }
+        }.GetNewClosure()
+    }
+
     $objects = @(Get-ChildItem "$cache\build" -Recurse -Filter *.obj)
     $compiled = @($objects | Where-Object LastWriteTimeUtc -ge $started)
     $binaries = @(Get-ChildItem $ctx.MSBuildOutput -File | Where-Object Extension -in '.dll', '.exe')

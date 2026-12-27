@@ -20,6 +20,7 @@
 			links { 'CitiCore' }
 			add_dependencies { 'citizen:server:impl' }
 			files { 'server/**.cpp', 'server/**.hpp', 'server/**.h' }
+			dofile(_ROOTPATH .. '/components/citizen-server-state/rust.lua')
     	else
 			links { 'CitiCore', 'dbghelp', 'psapi', 'comctl32', 'wininet', 'winhttp', 'crypt32' }
             add_dependencies { 'vendor:tinyxml2', 'vendor:concurrentqueue', 'vendor:tbb', 'vendor:boost_locale', 'vendor:openssl_crypto', 'vendor:citizen_util', 'vendor:xenium', 'citizen:resources:core', 'citizen:scripting:core' }

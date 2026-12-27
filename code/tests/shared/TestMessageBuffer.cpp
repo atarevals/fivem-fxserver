@@ -11,7 +11,8 @@
 
 using namespace fx;
 
-static bool g_lengthHack{true};
+// also switched by TestOneSyncRust.cpp
+bool g_lengthHack{true};
 
 namespace rl
 {
