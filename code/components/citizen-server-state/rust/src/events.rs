@@ -114,9 +114,6 @@ pub fn parse_explosion(reader: &mut BitReader, flags: ParseFlags) -> ExplosionEv
         f126: reader.read_bool(),
         ..Default::default()
     };
-    if flags.has(ParseFlags::LENGTH_HACK) {
-        event.f186 ^= 1; // deliberate mistake
-    }
     if flags.has(ParseFlags::BUILD_2944) {
         reader.read(1);
     }
