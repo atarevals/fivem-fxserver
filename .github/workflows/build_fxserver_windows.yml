@@ -94,6 +94,13 @@ jobs:
           $missing = $components | Where-Object { !(Test-Path "$env:ROOT_PACKAGE\$($_ -replace ':', '-').dll") }
           if ($missing) { throw "Components missing from the package: $($missing -join ', ')" }
 
+          # data/redist/crt carries the 14.34 runtime, which crashes binaries built with a newer MSVC on startup.
+          # Ship the runtime that belongs to the compiler used here.
+          $vc = "$env:ProgramFiles\Microsoft Visual Studio\2022\Enterprise\VC"
+          $crtVersion = (Get-Content "$vc\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt").Trim()
+          Copy-Item "$vc\Redist\MSVC\$crtVersion\x64\Microsoft.VC143.CRT\*.dll" $env:ROOT_PACKAGE -ErrorAction Stop
+          "Runtime: $((Get-Item "$env:ROOT_PACKAGE\msvcp140.dll").VersionInfo.FileVersion)"
+
           & $sevenZip a -mx=7 -bso0 $env:PACKAGE_ZIP "$env:ROOT_PACKAGE\*"
           exit $LASTEXITCODE
 
