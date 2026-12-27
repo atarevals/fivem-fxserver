@@ -114,8 +114,6 @@ jobs:
           "SaveResourceFile(GetCurrentResourceName(), 'js.ok', process.version, -1)" | Set-Content "$resource\server.js"
           "endpoint_add_tcp `"127.0.0.1:30120`"`nendpoint_add_udp `"127.0.0.1:30120`"`nsv_lan 1`nensure smoke" | Set-Content "$data\server.cfg"
 
-          & "$env:ROOT_PACKAGE\FXServer.exe" --version
-
           $server = Start-Process "$env:ROOT_PACKAGE\FXServer.exe" -ArgumentList '+exec server.cfg' -WorkingDirectory $data -PassThru `
             -RedirectStandardOutput "$data\out.log" -RedirectStandardError "$data\err.log"
           $info = $null
