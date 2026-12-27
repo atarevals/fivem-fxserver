@@ -2,141 +2,225 @@ name: Build FXServer (Windows x64)
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: What to do
+        type: choice
+        default: Incremental Build
+        options:
+          - Incremental Build
+          - Full Release Build
+          - OneSync Only Build
+          - Test Only
+      run_id:
+        description: 'Test Only: id of the run whose artifact to test (empty: the newest one)'
+        type: string
+
+run-name: ${{ inputs.mode }} (${{ github.ref_name }})
 
 permissions:
   contents: read
+  # read artifacts of earlier runs, delete replaced caches
+  actions: write
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  # MSBuild's logs hold absolute paths, so the location is part of the cached state
+  ROOT_REPO: D:\b\fivem
+  ROOT_PACKAGE: D:\b\FXServer
+  TOOLS_DIR: D:\b\tools
+  SCRIPTS: D:\b\fivem\.github\workflows\ci\fxserver
+  PACKAGE_NAME: FXServer-windows-x64.zip
+  GH_TOKEN: ${{ github.token }}
 
 jobs:
   build:
-    name: FXServer (Windows x64)
+    if: inputs.mode != 'Test Only'
+    name: ${{ inputs.mode }}
     # windows-latest no longer ships Visual Studio 2022, which the codebase requires
     runs-on: windows-2022
-    timeout-minutes: 350
+    timeout-minutes: 120
     env:
-      # the workspace drive (D:) is too small for the source tree and build output
-      ROOT_REPO: C:\b\fivem
-      ROOT_PACKAGE: C:\b\FXServer
-      PACKAGE_ZIP: C:\b\FXServer-windows-x64.zip
+      MODE: ${{ fromJSON('{"Incremental Build":"incremental","Full Release Build":"full","OneSync Only Build":"onesync","Test Only":"test"}')[inputs.mode] }}
+      CI_PROJECT_DIR: D:\b\fivem
+      CI_COMMIT_REF_NAME: ${{ github.ref_name }}
+      CI_COMMIT_SHA: ${{ github.sha }}
+      CFX_PRODUCT_NAME: fxserver
+      # this project has all of OneSync's sources, the ignored ones are RedM's copy of it and the unit tests
+      ONESYNC_PROJECT: citizen-server-state-fivesv
+      ONESYNC_IGNORED: citizen-server-state-rdr3sv CitiTest
       # node-gyp 9 needs distutils, which Python 3.12 removed. The build calls both `py` and `py -3`.
       PY_PYTHON: '3.11'
       PY_PYTHON3: '3.11'
-    defaults:
-      run:
-        shell: pwsh
     steps:
-      # premake5.lua pins this SDK, but neither the runner image nor the Visual Studio 2022 installer carries it anymore
-      - name: Install Windows SDK 10.0.22000
-        run: |
-          $installer = "$env:RUNNER_TEMP\winsdksetup.exe"
-          Invoke-WebRequest https://download.microsoft.com/download/1/0/e/10e6da02-01f7-40d4-8942-b98b53b36cf9/windowssdk/winsdksetup.exe -OutFile $installer
-          if ((Get-FileHash $installer).Hash -ne '521B6410D3FDD92ADBCFE941FC24746EA340288B3767FE39026BC70907AE0322') {
-            throw 'Unexpected Windows SDK installer hash'
-          }
-          $process = Start-Process $installer -Wait -PassThru -ArgumentList '/features + /quiet /norestart'
-          "Installer exit code: $($process.ExitCode)"
-          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
-          foreach ($file in 'Include\10.0.22000.0\um\windows.h', 'Debuggers\x64\symstore.exe') {
-            if (!(Test-Path "$kits\$file")) { throw "Windows SDK file missing: $file" }
-          }
-
       - name: Checkout
+        id: checkout
         run: |
-          git init $env:ROOT_REPO
+          git init -q $env:ROOT_REPO
           cd $env:ROOT_REPO
           git config core.symlinks true
           git config core.longpaths true
           git remote add origin "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git"
-          git fetch --depth=1 origin $env:GITHUB_SHA
+          git fetch -q --depth=1 origin $env:GITHUB_SHA
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          git checkout --detach FETCH_HEAD
+          git checkout -q --detach FETCH_HEAD
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          git submodule update --init --depth=1 --jobs=8
-          exit $LASTEXITCODE
+
+          function Get-Key($Lines) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Lines -join "`n"))).Substring(0, 16) }
+          "submodules=$(Get-Key (git ls-files -s | Select-String '^160000'))" >> $env:GITHUB_OUTPUT
+          "resources=$(Get-Key (git rev-parse HEAD:ext/system-resources HEAD:ext/native-doc-gen))" >> $env:GITHUB_OUTPUT
+
+          $vc = "$(& code\tools\ci\vswhere.exe -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)\VC"
+          $msvc = (Get-Content $vc\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt).Trim()
+          $cl = (Get-Item $vc\Tools\MSVC\$msvc\bin\HostX64\x64\cl.exe).VersionInfo.FileVersion -replace '[^\d.]'
+          "TOOLCHAIN=msvc$msvc-cl$cl-sdk22000" >> $env:GITHUB_ENV
+
+          # Rust support switches itself on with the first Cargo.lock outside the submodules
+          $locks = @(git ls-files 'Cargo.lock' '*/Cargo.lock')
+          if (!$locks -and (git ls-files 'Cargo.toml' '*/Cargo.toml')) { throw 'Cargo.toml without a committed Cargo.lock' }
+          if ($locks) {
+            "RUST_WORKSPACES=$($locks -join ';')" >> $env:GITHUB_ENV
+            "rust=$(Get-Key ($locks | ForEach-Object { git rev-parse ":$_" }))" >> $env:GITHUB_OUTPUT
+          }
 
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
-      - name: Tool versions
-        run: |
-          py -3 --version
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node --version
-          Get-PSDrive C, D | Format-Table Name, Free
+      # A full build compiles everything itself. The downloads below are pinned by hash or commit, so it can share them.
+      - name: Restore build state
+        if: env.MODE != 'full'
+        uses: actions/cache/restore@v6
+        with:
+          path: D:\b\fivem\.build-cache
+          key: fxserver-build-${{ env.TOOLCHAIN }}-${{ github.run_id }}
+          restore-keys: fxserver-build-${{ env.TOOLCHAIN }}-
 
-      # The same script the official GitLab pipeline runs. Dry run skips symbol uploads.
-      - name: Build and pack
-        env:
-          CI_PROJECT_DIR: ${{ env.ROOT_REPO }}
-          CI_COMMIT_REF_NAME: ${{ github.ref_name }}
-          CI_COMMIT_SHA: ${{ github.sha }}
-          CI_PIPELINE_ID: ${{ github.run_number }}
-          CFX_PRODUCT_NAME: fxserver
-          CFX_DRY_RUN: 'true'
+      - name: Submodule cache
+        uses: actions/cache@v6
+        with:
+          path: D:\b\fivem\.git\modules
+          key: submodules-${{ steps.checkout.outputs.submodules }}
+
+      - name: Windows SDK cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            C:\Program Files*\Windows Kits\10\bin\10.0.22000.0
+            C:\Program Files*\Windows Kits\10\Include\10.0.22000.0
+            C:\Program Files*\Windows Kits\10\Lib\10.0.22000.0
+            C:\Program Files*\Windows Kits\10\References\10.0.22000.0
+            C:\Program Files*\Windows Kits\10\UnionMetadata\10.0.22000.0
+            C:\Program Files*\Windows Kits\10\Platforms\UAP\10.0.22000.0
+            C:\Program Files*\Windows Kits\10\DesignTime\CommonConfiguration\Neutral\UAP\10.0.22000.0
+          key: windows-sdk-10.0.22000.832-v1
+
+      - name: System resources cache
+        if: env.MODE != 'onesync'
+        uses: actions/cache@v6
+        with:
+          path: D:\b\fivem\ext\system-resources\data
+          key: system-resources-${{ steps.checkout.outputs.resources }}
+
+      - name: Cargo cache
+        if: steps.checkout.outputs.rust
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            ~\.cargo\git\db
+          key: cargo-${{ steps.checkout.outputs.rust }}
+          restore-keys: cargo-
+
+      - name: Submodules and Windows SDK
+        run: pwsh -NoProfile -File $env:SCRIPTS\setup.ps1; exit $LASTEXITCODE
+
+      - name: Build
+        id: build
+        run: pwsh -NoProfile -File $env:SCRIPTS\build.ps1 -Mode $env:MODE; exit $LASTEXITCODE
+
+      - name: Compress package
+        if: env.MODE != 'onesync'
         run: |
-          cd $env:ROOT_REPO
-          pwsh -NoProfile -File code\tools\ci\build_server_windows.ps1
+          & "$env:ROOT_REPO\code\tools\ci\7z.exe" a -tzip -mx=5 -bso0 "D:\b\$env:PACKAGE_NAME" "$env:ROOT_PACKAGE\*"
           exit $LASTEXITCODE
 
-      - name: Package
-        id: package
-        run: |
-          $sevenZip = "$env:ROOT_REPO\code\tools\ci\7z.exe"
-          & $sevenZip x "$env:ROOT_REPO\out\server.zip" "-o$env:ROOT_PACKAGE" -y -bso0
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-
-          # svadhesive is closed source. The server refuses to start while a listed component is missing,
-          # upstream's code/tools/ci/wsl-build.sh drops it from public builds the same way.
-          $componentsPath = "$env:ROOT_PACKAGE\components.json"
-          $components = Get-Content -Raw $componentsPath | ConvertFrom-Json | Where-Object { $_ -ne 'svadhesive' }
-          ConvertTo-Json $components | Set-Content $componentsPath
-
-          $missing = $components | Where-Object { !(Test-Path "$env:ROOT_PACKAGE\$($_ -replace ':', '-').dll") }
-          if ($missing) { throw "Components missing from the package: $($missing -join ', ')" }
-
-          # data/redist/crt carries the 14.34 runtime, which crashes binaries built with a newer MSVC on startup.
-          # Ship the runtime that belongs to the compiler used here.
-          $vc = "$env:ProgramFiles\Microsoft Visual Studio\2022\Enterprise\VC"
-          $crtVersion = (Get-Content "$vc\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt").Trim()
-          Copy-Item "$vc\Redist\MSVC\$crtVersion\x64\Microsoft.VC143.CRT\*.dll" $env:ROOT_PACKAGE -ErrorAction Stop
-          "Runtime: $((Get-Item "$env:ROOT_PACKAGE\msvcp140.dll").VersionInfo.FileVersion)"
-
-          & $sevenZip a -mx=7 -bso0 $env:PACKAGE_ZIP "$env:ROOT_PACKAGE\*"
-          exit $LASTEXITCODE
-
-      - name: Smoke test
-        run: |
-          $data = 'C:\b\server-data'
-          $resource = "$data\resources\smoke"
-          New-Item -ItemType Directory $resource | Out-Null
-          "fx_version 'cerulean'`ngame 'gta5'`nlua54 'yes'`nserver_scripts { 'server.lua', 'server.js' }" | Set-Content "$resource\fxmanifest.lua"
-          "SaveResourceFile(GetCurrentResourceName(), 'lua.ok', _VERSION, -1)" | Set-Content "$resource\server.lua"
-          "SaveResourceFile(GetCurrentResourceName(), 'js.ok', process.version, -1)" | Set-Content "$resource\server.js"
-          "endpoint_add_tcp `"127.0.0.1:30120`"`nendpoint_add_udp `"127.0.0.1:30120`"`nsv_lan 1`nensure smoke" | Set-Content "$data\server.cfg"
-
-          $server = Start-Process "$env:ROOT_PACKAGE\FXServer.exe" -ArgumentList '+exec server.cfg' -WorkingDirectory $data -PassThru `
-            -RedirectStandardOutput "$data\out.log" -RedirectStandardError "$data\err.log"
-          $info = $null
-          for ($i = 0; $i -lt 60 -and !$server.HasExited; $i++) {
-            Start-Sleep 2
-            try { $info = Invoke-RestMethod http://127.0.0.1:30120/info.json -TimeoutSec 5 } catch { continue }
-            if ((Test-Path "$resource\lua.ok") -and (Test-Path "$resource\js.ok")) { break }
-          }
-          $exited = $server.HasExited
-          if ($exited) { "Server exited early with code $($server.ExitCode)" } else { Stop-Process $server }
-
-          Get-Content "$data\out.log", "$data\err.log"
-          $info | ConvertTo-Json -Depth 5
-          foreach ($marker in 'lua.ok', 'js.ok') { "${marker}: $(Get-Content "$resource\$marker" -ErrorAction Ignore)" }
-
-          if ($exited -or !$info) { throw 'FXServer did not stay up and answer on port 30120' }
-          if (!(Test-Path "$resource\lua.ok") -or !(Test-Path "$resource\js.ok")) { throw 'A script runtime did not run the test resource' }
-
-      # Uploaded even if the smoke test fails, so the build can still be inspected
+      # Uploaded before the runtime test, so a build that fails it can still be inspected
       - name: Upload package
-        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        if: env.MODE != 'onesync'
         uses: actions/upload-artifact@v7
         with:
-          path: ${{ env.PACKAGE_ZIP }}
+          path: D:\b\${{ env.PACKAGE_NAME }}
           archive: false
           if-no-files-found: error
+
+      - name: Upload OneSync DLL
+        if: env.MODE == 'onesync'
+        uses: actions/upload-artifact@v7
+        with:
+          name: citizen-server-state-fivesv
+          path: ${{ env.ROOT_PACKAGE }}
+          if-no-files-found: error
+
+      - name: Put the OneSync DLL into its baseline package
+        if: env.MODE == 'onesync'
+        run: |
+          gh run download ${{ steps.build.outputs.baseline-run }} -R $env:GITHUB_REPOSITORY -n $env:PACKAGE_NAME -D D:\b\baseline
+          if ($LASTEXITCODE) { throw 'The baseline package is gone. Run an incremental build to make a new one.' }
+          $baseline = Split-Path (Get-ChildItem D:\b\baseline -Recurse -Filter FXServer.exe | Select-Object -First 1).FullName
+          Get-ChildItem $env:ROOT_PACKAGE -Exclude build-info.json | ForEach-Object {
+            "$($_.Name): $((Get-FileHash "$baseline\$($_.Name)").Hash.Substring(0, 12)) -> $((Get-FileHash $_).Hash.Substring(0, 12))"
+            Copy-Item $_ $baseline -Force
+          }
+          "ROOT_PACKAGE=$baseline" >> $env:GITHUB_ENV
+
+      - name: Runtime test
+        run: pwsh -NoProfile -File $env:SCRIPTS\test.ps1 -Package $env:ROOT_PACKAGE; exit $LASTEXITCODE
+
+      - name: Save build state
+        if: steps.build.outputs.save == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: D:\b\fivem\.build-cache
+          key: fxserver-build-${{ env.TOOLCHAIN }}-${{ github.run_id }}
+
+      # Free repositories get 10 GB. The newest state replaces the ones before it on the same branch.
+      - name: Remove replaced build states
+        if: steps.build.outputs.save == 'true'
+        run: |
+          $states = gh cache list -R $env:GITHUB_REPOSITORY --ref $env:GITHUB_REF --key fxserver-build- --limit 100 --json id,key,sizeInBytes | ConvertFrom-Json
+          $states | ForEach-Object { "{0,6} MB {1}" -f [int]($_.sizeInBytes / 1MB), $_.key }
+          $current = "fxserver-build-$env:TOOLCHAIN-$env:GITHUB_RUN_ID"
+          if ($states.key -contains $current) {
+            $states | Where-Object key -ne $current | ForEach-Object { gh cache delete $_.id -R $env:GITHUB_REPOSITORY }
+          }
+          exit 0
+
+  test:
+    if: inputs.mode == 'Test Only'
+    name: Test Only
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github
+      - name: Download package
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          $run = $env:RUN_ID
+          if (!$run) {
+            $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts?name=$env:PACKAGE_NAME&per_page=100" --jq '[.artifacts[]|select(.expired|not)]|sort_by(.created_at)|last|.workflow_run.id'
+          }
+          if ($run -notmatch '^\d+$') { throw 'No package to test' }
+          "Testing the package of run $run" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          gh run download $run -R $env:GITHUB_REPOSITORY -n $env:PACKAGE_NAME -D D:\b\package
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "ROOT_PACKAGE=$(Split-Path (Get-ChildItem D:\b\package -Recurse -Filter FXServer.exe | Select-Object -First 1).FullName)" >> $env:GITHUB_ENV
+      - name: Runtime test
+        run: pwsh -NoProfile -File .github\workflows\ci\fxserver\test.ps1 -Package $env:ROOT_PACKAGE; exit $LASTEXITCODE
