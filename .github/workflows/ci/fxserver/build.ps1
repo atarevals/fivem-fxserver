@@ -115,11 +115,9 @@ try {
         Measure-Stage 'Running MSBuild' { Invoke-RunMSBuild -Context $ctx -Tools $tools }.GetNewClosure()
     }
 
-    if ($env:ONESYNC_RUST_LIB -and $Mode -ne 'onesync') {
-        Measure-Stage 'Comparing Rust with C++' {
-            & "$($ctx.MSBuildOutput)\CitiTest.exe" '[onesync-rust]'
-            if ($LASTEXITCODE) { throw 'The Rust and C++ parts of OneSync disagree' }
-        }.GetNewClosure()
+    if ($env:ONESYNC_RUST_LIB) {
+        $log = Get-ChildItem "$cache\build" -Recurse -Filter "$env:ONESYNC_PROJECT.lastbuildstate" | Select-Object -First 1
+        if ((Get-Content -Raw "$($log.DirectoryName)\link.command.1.tlog") -notmatch 'onesync\.lib') { throw "$env:ONESYNC_PROJECT was linked without its Rust library" }
     }
 
     $objects = @(Get-ChildItem "$cache\build" -Recurse -Filter *.obj)
@@ -152,6 +150,18 @@ try {
             # data/redist/crt carries the 14.34 runtime, which crashes binaries built with a newer MSVC on startup
             $redist = (Get-Content "$($ctx.VSDir)\VC\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt").Trim()
             Copy-Item "$($ctx.VSDir)\VC\Redist\MSVC\$redist\x64\Microsoft.VC143.CRT\*.dll" $env:ROOT_PACKAGE -ErrorAction Stop
+        }.GetNewClosure()
+    }
+    if ($env:ONESYNC_RUST_LIB -and $Mode -ne 'onesync') {
+        Measure-Stage 'Comparing Rust with C++' {
+            # The test program loads the server's components, and exits with 0 and no output where it cannot find them.
+            Copy-Item "$($ctx.MSBuildOutput)\CitiTest.exe" $env:ROOT_PACKAGE
+            Push-Location $env:ROOT_PACKAGE
+            $output = .\CitiTest.exe '[onesync-rust]' 2>&1 | Out-String
+            Pop-Location
+            Remove-Item "$env:ROOT_PACKAGE\CitiTest.exe"
+            $output
+            if ($output -notmatch 'All tests passed') { throw 'The comparison of the Rust and C++ parts of OneSync did not pass' }
         }.GetNewClosure()
     }
     [ordered]@{
